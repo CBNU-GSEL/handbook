@@ -42,6 +42,19 @@ internal or private documentation instead of duplicating it here.
 Use [Mermaid](https://zensical.org/docs/authoring/diagrams/) for diagrams
 instead of images; Mermaid diagrams stay text-diffable.
 
+## Commits and pull requests
+
+- Format every commit subject as `type(scope): <gitmoji> <subject>` (72
+  characters or fewer, using an official Unicode emoji from
+  [gitmoji.dev](https://gitmoji.dev/)).
+- Use Conventional Commits for pull request titles (gitmoji is optional in
+  pull request titles).
+- Use a GitHub no-reply commit email
+  (`<id>+<login>@users.noreply.github.com`) for both author and committer.
+- Do not include automated AI or model attribution footers or unsolicited
+  `Co-authored-by` trailers in commit messages, pull request titles, or pull
+  request bodies.
+
 ## Before opening a pull request
 
 ```bash

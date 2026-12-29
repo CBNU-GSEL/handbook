@@ -1,0 +1,280 @@
+name: pr-commit-policy
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+concurrency:
+  group: pr-commit-policy-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  pr-commit-policy:
+    name: pr-commit-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        timeout-minutes: 2
+        with:
+          python-version: "3.12"
+
+      - name: Run commit-check (Conventional Commits, PR title, CC013 AI ban)
+        uses: commit-check/commit-check-action@2c190c631800653d55e967dda627548b10047962 # v2.28.2
+        timeout-minutes: 2
+        with:
+          message: true
+          branch: false
+          pr-title: true
+          pr-body-ai-attribution: true
+          config-source: head
+
+      - name: Check gitmoji, AI attribution, and commit identity
+        shell: bash
+        timeout-minutes: 2
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from __future__ import annotations
+
+          import os
+          import re
+          import subprocess
+          import sys
+
+          OFFICIAL_GITMOJIS: frozenset[str] = frozenset(
+              (
+                  "⏪", "♻", "♿", "⚗", "⚡", "⚰", "✅", "✈", "✏", "✨", "➕", "➖",
+                  "⬆", "⬇", "🌐", "🌱", "🍱", "🍻", "🎉", "🎨", "🏗", "🏷", "🐛", "👔",
+                  "👥", "👷", "👽", "💄", "💚", "💡", "💥", "💩", "💫", "💬", "💸", "📄",
+                  "📈", "📌", "📝", "📦", "📱", "📸", "🔀", "🔇", "🔊", "🔍", "🔐", "🔒",
+                  "🔖", "🔥", "🔧", "🔨", "🗃", "🗑", "🙈", "🚀", "🚑", "🚚", "🚧", "🚨",
+                  "🚩", "🚸", "🛂", "🤡", "🥅", "🥚", "🦖", "🦺", "🧐", "🧑‍💻", "🧪",
+                  "🧱", "🧵", "🩹", "🩺",
+              )
+          )
+
+          CONVENTIONAL_SUBJECT_RE = re.compile(
+              r"^(feat|fix|docs|refactor|test|build|ci|chore|perf|revert|style)"
+              r"(?:\([a-z0-9._/-]+\))?!?:\s+(?P<rest>.+)$"
+          )
+
+          BOT_AUTHORS: frozenset[str] = frozenset(
+              {"dependabot[bot]", "renovate[bot]", "pre-commit-ci[bot]"}
+          )
+
+          MODEL_OR_AGENT_RE = re.compile(
+              r"(?i)(?<![a-z0-9])("
+              r"claude|anthropic|opus|sonnet|haiku|"
+              r"codex|chatgpt|openai|gpt(?:[-_ ]?\d+(?:\.\d+)*)?|"
+              r"gemini|bard|copilot|github[-_ ]?copilot|"
+              r"google[-_ ]?labs[-_ ]?jules|google[-_ ]?jules|jules\[bot\]|"
+              r"kimi|glm(?:[-_ ]?\d+)?|deepseek|qwen|llama|"
+              r"cursor|windsurf|aider|cline|antigravity|"
+              r"llm|ai(?:\s+(?:assistant|agent|model|bot))?|language\s+model"
+              r")(?![a-z0-9])"
+          )
+
+          ATTR_TRAILER_RE = re.compile(
+              r"(?i)^\s*(?:assisted-by|authored-by|created-by|(?:x-)?generated-(?:by|with)|"
+              r"ai-model|model-used)\s*:"
+          )
+
+          COAUTHOR_TRAILER_RE = re.compile(r"(?i)^\s*(?:co-authored-by|co-author)\s*:")
+
+          EN_ATTR_PHRASE_RE = re.compile(
+              r"(?i)(?:^|[\s(*_>\[—–\-•🤖✨])"
+              r"(?:generated|written|drafted|authored|created|assisted|powered|built|made|"
+              r"prepared|composed|summarized|reviewed|edited)\s+"
+              r"(?:by|with|using|via)\s+[^\n]{0,80}"
+          )
+
+          KO_ATTR_PHRASE_RE = re.compile(
+              r"(?i)(?:opus|sonnet|haiku|claude|chatgpt|gpt|codex|gemini|copilot|kimi|glm|ai|llm)"
+              r"[^\n]{0,20}(?:로|으로|가|이|에서)\s*"
+              r"(?:생성|작성|초안|제작|자동\s*작성|요약|리뷰)"
+          )
+
+          FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+          NOREPLY_EMAIL_RE = re.compile(r"^[0-9]+\+[A-Za-z0-9-]+@users\.noreply\.github\.com$")
+          FORBIDDEN_EMAIL_RE = re.compile(r"(?i)(?:\.local$|^noreply@github\.com$)")
+
+
+          def normalize_text(text: str) -> str:
+              text = text.replace("\r\n", "\n").replace("\r", "\n")
+              return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+
+
+          def check_commit_subject(label: str, text: str) -> list[str]:
+              subject = ""
+              for line in normalize_text(text).split("\n"):
+                  if line.strip():
+                      subject = line.strip()
+                      break
+              if not subject:
+                  return [f"{label}: empty commit subject"]
+              if subject.startswith(("Merge ", 'Revert "')):
+                  return []
+              match = CONVENTIONAL_SUBJECT_RE.match(subject)
+              if not match:
+                  return [
+                      f"{label}: commit subject must follow `type(scope): <gitmoji> <subject>` "
+                      f"(got: {subject[:100]})"
+                  ]
+              parts = match.group("rest").split(None, 1)
+              if len(parts) < 2:
+                  return [
+                      f"{label}: commit subject must include an official gitmoji.dev emoji "
+                      f"and a description after `type(scope): ` (got: {subject[:100]})"
+                  ]
+              token = parts[0].replace("\ufe0f", "")
+              if token not in OFFICIAL_GITMOJIS:
+                  return [
+                      f"{label}: first token after `type(scope): ` must be an official Unicode emoji "
+                      f"from https://gitmoji.dev (got {parts[0]!r} in: {subject[:100]})"
+                  ]
+              if len(subject) > 72:
+                  return [f"{label}: commit subject exceeds 72 characters ({len(subject)} chars)"]
+              return []
+
+
+          def filter_scannable_lines(text: str) -> list[tuple[int, str]]:
+              lines = normalize_text(text).split("\n")
+              result: list[tuple[int, str]] = []
+              fence_char = ""
+              fence_len = 0
+              held: list[tuple[int, str]] = []
+              for idx, line in enumerate(lines, start=1):
+                  if not fence_char:
+                      match = FENCE_OPEN_RE.match(line)
+                      if match:
+                          marker, info = match.group(1), match.group(2)
+                          if marker[0] == "`" and "`" in info:
+                              result.append((idx, line))
+                          else:
+                              fence_char = marker[0]
+                              fence_len = len(marker)
+                              held = [(idx, line)]
+                          continue
+                      result.append((idx, line))
+                  else:
+                      held.append((idx, line))
+                      if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                          fence_char = ""
+                          fence_len = 0
+                          held = []
+              if fence_char:
+                  result.extend(held)
+              return result
+
+
+          def scan_text(label: str, text: str) -> list[str]:
+              violations: list[str] = []
+              for line_no, line in filter_scannable_lines(text):
+                  stripped = line.strip()
+                  if not stripped:
+                      continue
+                  if ATTR_TRAILER_RE.match(line):
+                      violations.append(f"{label}:{line_no}: attribution trailer not allowed: {stripped[:160]}")
+                      continue
+                  if COAUTHOR_TRAILER_RE.match(line):
+                      violations.append(f"{label}:{line_no}: Co-authored-by trailer not allowed: {stripped[:160]}")
+                      continue
+                  en_match = EN_ATTR_PHRASE_RE.search(line)
+                  if en_match and MODEL_OR_AGENT_RE.search(en_match.group(0)):
+                      violations.append(f"{label}:{line_no}: AI/model attribution not allowed: {stripped[:160]}")
+                      continue
+                  if KO_ATTR_PHRASE_RE.search(line):
+                      violations.append(f"{label}:{line_no}: AI/model attribution not allowed: {stripped[:160]}")
+                      continue
+              return violations
+
+
+          def check_identity(label: str, role: str, name: str, email: str) -> list[str]:
+              name = normalize_text(name).strip()
+              email = normalize_text(email).strip()
+              if name in BOT_AUTHORS:
+                  return []
+              if FORBIDDEN_EMAIL_RE.search(email):
+                  return [f'{label}: {role} email "{email}" is forbidden by commit identity policy']
+              if not NOREPLY_EMAIL_RE.match(email):
+                  return [
+                      f'{label}: {role} email "{email}" must be a GitHub no-reply address '
+                      "(<id>+<login>@users.noreply.github.com)"
+                  ]
+              return []
+
+
+          def git_output(args: list[str]) -> str:
+              env = os.environ.copy()
+              env["LC_ALL"] = "C"
+              proc = subprocess.run(["git", *args], env=env, capture_output=True, text=True, check=False)
+              if proc.returncode != 0:
+                  raise RuntimeError(proc.stderr.strip() or f"git {' '.join(args)} failed")
+              return proc.stdout
+
+
+          def main() -> int:
+              base_ref = os.environ.get("BASE_REF", "")
+              head_sha = os.environ.get("HEAD_SHA", "")
+              pr_title = os.environ.get("PR_TITLE", "")
+              pr_body = os.environ.get("PR_BODY", "")
+
+              violations: list[str] = []
+              head = git_output(["rev-parse", "--verify", "--quiet", f"{head_sha}^{{commit}}"]).strip()
+              base = git_output(
+                  ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{base_ref}^{{commit}}"]
+              ).strip()
+              shas = [s.strip() for s in git_output(["rev-list", head, "--not", base]).splitlines() if s.strip()]
+
+              for sha in shas:
+                  short = sha[:7]
+                  msg = git_output(["log", "-1", "--format=%B", sha])
+                  ident = git_output(["log", "-1", "--format=%an%n%ae%n%cn%n%ce", sha]).splitlines()
+                  an = ident[0].strip() if ident else ""
+                  if an not in BOT_AUTHORS:
+                      violations.extend(check_commit_subject(f"commit {short}", msg))
+                  violations.extend(scan_text(f"commit {short}", msg))
+                  if len(ident) >= 4:
+                      an, ae, cn, ce = ident[:4]
+                      violations.extend(check_identity(f"commit {short}", "author", an, ae))
+                      violations.extend(check_identity(f"commit {short}", "committer", cn, ce))
+
+              if pr_title:
+                  violations.extend(scan_text("pull request title", pr_title))
+              if pr_body:
+                  violations.extend(scan_text("pull request body", pr_body))
+
+              print(f"Scanned {len(shas)} commit(s), PR title, and PR body.")
+              if violations:
+                  for item in violations:
+                      print(f"::error::{item}")
+                  print(
+                      f"PR/commit policy check failed with {len(violations)} violation(s).",
+                      file=sys.stderr,
+                  )
+                  return 1
+              print("PR/commit policy check passed.")
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
