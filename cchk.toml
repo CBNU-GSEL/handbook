@@ -1,0 +1,16 @@
+# Commit and pull request policy (https://commit-check.com)
+
+[commit]
+conventional_commits = true
+# Leading gitmoji sits between "type(scope): " and the description verb.
+subject_imperative = false
+subject_capitalized = false
+subject_max_length = 72
+allow_empty_commits = false
+allow_fixup_commits = false
+allow_wip_commits = false
+ai_attribution = "forbid"
+ignore_authors = ["dependabot[bot]", "renovate[bot]", "pre-commit-ci[bot]"]
+
+[branch]
+conventional_branch = false
